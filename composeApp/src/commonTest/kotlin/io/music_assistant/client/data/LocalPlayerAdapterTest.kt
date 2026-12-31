@@ -513,9 +513,9 @@ class LocalPlayerAdapterTest {
         val prepared = async { adapter.prepareQueue(local.id) }
         await { client.recoveries.value.takeIf { it > 0 } }
         press(PlayerAction.Pause)
+        assertFalse(withTimeout(TIMEOUT_MS) { prepared.await() }, "cancel before reconnect")
         player.connect()
         assertEquals(PAUSE, client.nextSent().command)
-        assertFalse(prepared.await())
         assertTrue(player.held.value)
     }
 
@@ -526,6 +526,36 @@ class LocalPlayerAdapterTest {
         assertEquals(PLAY, client.nextSent().command)
         adapter.onServerPlayerUpdate(local.copy(isPlaying = false))
         assertFalse(adapter.localPlayerData.value?.pendingPlay == true)
+    }
+
+    @Test
+    fun aDisconnectedFollowerDoesNotBlockTheLeaderQueue() = runBlocking<Unit> {
+        val local = playing()
+        val beforePause = adapter.pauseMark
+        adapter.onServerPlayerUpdate(local.copy(queueId = "leader", syncedTo = "leader"))
+        press(PlayerAction.Pause)
+        assertEquals(PAUSE, client.nextSent().command)
+        player.state.value = PlayerState.Reconnecting(1, null, AudioStatus.IDLE)
+        assertFalse(adapter.prepareQueue("leader", beforePause))
+        assertTrue(player.held.value)
+        assertTrue(withTimeout(TIMEOUT_MS) { adapter.prepareQueue("leader") })
+        assertFalse(player.held.value)
+        assertEquals(0, client.recoveries.value)
+    }
+
+    @Test
+    fun aLeaderPlayWaitsForAnOfflinePauseToDrain() = runBlocking<Unit> {
+        val local = playing()
+        adapter.onServerPlayerUpdate(local.copy(queueId = "leader", syncedTo = "leader"))
+        player.state.value = PlayerState.Reconnecting(1, null, AudioStatus.IDLE)
+        press(PlayerAction.Pause)
+        await { client.recoveries.value.takeIf { it > 0 } }
+        val prepared = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { adapter.prepareQueue("leader") }
+        assertFalse(prepared.isCompleted)
+        player.connect()
+        assertEquals(PAUSE, client.nextSent().command)
+        assertTrue(withTimeout(TIMEOUT_MS) { prepared.await() })
+        assertFalse(player.held.value)
     }
 
     @Test

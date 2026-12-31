@@ -11,7 +11,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -19,7 +18,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.concurrent.Volatile
 
 /**
  * Local-player commands travel over the MA API, not over Sendspin. While the
@@ -65,17 +63,22 @@ internal class LocalCommandQueue(
     private val pending = MutableStateFlow(false)
 
     /** Bumped by every Pause and Stop: a later one cancels a [sendOrDrop] that still waits. */
-    @Volatile
-    private var pauses = 0
+    private val pauses = MutableStateFlow(0)
 
     /** The count of Pause and Stop so far; take it when the command is given, before any launch. */
-    val pauseMark: Int get() = pauses
+    val pauseMark: Int get() = pauses.value
 
     private data class Entry(val action: PlayerAction, val request: Request)
 
     init {
-        scope.launch { isReady.filter { it }.collect { wake.trySend(Unit) } }
-        scope.launch { wake.consumeEach { if (isReady.value) drain() } }
+        scope.launch {
+            wake.consumeEach {
+                // Subscribe after enqueue. An existing collector can miss a brief offline state
+                // and suppress the next true as a duplicate, leaving the command stranded.
+                isReady.first { it }
+                drain()
+            }
+        }
     }
 
     /** Counted pauses that [sendOrQueue] has not queued or sent yet; every [sendOrDrop] waits for them. */
@@ -89,8 +92,8 @@ internal class LocalCommandQueue(
      * so a waiting Play still wins.
      */
     fun countPause(byApp: Boolean = false) {
-        if (!byApp) pauses++
         pausesInFlight.update { it + 1 }
+        if (!byApp) pauses.update { it + 1 }
     }
 
     suspend fun sendOrQueue(action: PlayerAction, request: Request, counted: Boolean = false) {
@@ -107,11 +110,8 @@ internal class LocalCommandQueue(
             return
         }
         if (!isReady.value) {
-            // Enqueue first: the drain must see the entry when readiness flips.
             enqueue(action, request)
             requestRecovery()
-            // Readiness can flip between the check and the enqueue, and its wake-up then finds an
-            // empty queue. A second wake-up drains the entry, or does nothing while not ready.
             wake.trySend(Unit)
             return
         }
@@ -134,7 +134,7 @@ internal class LocalCommandQueue(
     suspend fun sendOrDrop(
         requests: List<Request>,
         wait: DropWait = DropWait.SHORT,
-        pausesBefore: Int = pauses,
+        pausesBefore: Int = pauseMark,
         beforeSend: () -> Unit = {},
     ): Boolean {
         if (!isReady.value) requestRecovery()
@@ -142,7 +142,7 @@ internal class LocalCommandQueue(
         val clear = awaitClear(wait, command)
         return when {
             !clear -> false.also { log.i { "Dropped $command: the server is unreachable" } }
-            pauses != pausesBefore -> false.also { log.i { "Dropped $command: a later pause replaced it" } }
+            pauseMark != pausesBefore -> false.also { log.i { "Dropped $command: a later pause replaced it" } }
             else -> {
                 beforeSend()
                 requests.all { request ->
@@ -153,20 +153,31 @@ internal class LocalCommandQueue(
     }
 
     /** Library and queue-item plays send outside this queue, but must follow its pauses. */
-    suspend fun awaitPlaybackReady(): Boolean {
-        if (!isReady.value) requestRecovery()
-        return awaitClear(DropWait.SHORT, null)
+    suspend fun awaitPlaybackReady(pausesBefore: Int = pauseMark, targetsLeader: Boolean = false): Boolean {
+        // The server redirects a synced member's Pause to its leader. Never overtake it.
+        if (!isReady.value && (!targetsLeader || pending.value)) requestRecovery()
+        return withTimeoutOrNull(SEND_OR_DROP_WAIT_MS) {
+            combine(readyToSend(targetsLeader), pauses) { ready, mark ->
+                when {
+                    mark != pausesBefore -> false
+                    ready -> true
+                    else -> null
+                }
+            }.filterNotNull().first()
+        } ?: false
     }
 
-    private suspend fun awaitClear(wait: DropWait, command: String?): Boolean {
-        val clear = combine(isReady, pending, pausesInFlight) { ready, queued, inFlight ->
-            ready && !queued && inFlight == 0
+    private fun readyToSend(targetsLeader: Boolean = false) =
+        combine(isReady, pending, pausesInFlight) { ready, queued, inFlight ->
+            (targetsLeader || ready) && !queued && inFlight == 0
         }
-        if (withTimeoutOrNull(SEND_OR_DROP_WAIT_MS) { clear.first { it } } != null) return true
+
+    private suspend fun awaitClear(wait: DropWait, command: String?): Boolean {
+        if (withTimeoutOrNull(SEND_OR_DROP_WAIT_MS) { readyToSend().first { it } } != null) return true
         if (wait == DropWait.SHORT || !recovering.value) return false
         log.i { "Still reconnecting; $command waits up to ${RECONNECT_WAIT_MS / 1_000} s" }
         return withTimeoutOrNull(RECONNECT_WAIT_MS - SEND_OR_DROP_WAIT_MS) {
-            combine(clear, recovering) { open, comingBack ->
+            combine(readyToSend(), recovering) { open, comingBack ->
                 when {
                     open -> true
                     comingBack -> null

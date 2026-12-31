@@ -1451,10 +1451,11 @@ class MainDataSource(
     }
 
     fun queueAction(action: QueueAction) {
+        val pauseMark = localPlayerController.pauseMark
         launch {
             when (action) {
                 is QueueAction.PlayQueueItem -> {
-                    if (!localPlayerController.prepareQueue(action.queueId)) return@launch
+                    if (!localPlayerController.prepareQueue(action.queueId, pauseMark)) return@launch
                     apiClient.sendRequest(
                         Request.Queue.playIndex(
                             queueId = action.queueId,

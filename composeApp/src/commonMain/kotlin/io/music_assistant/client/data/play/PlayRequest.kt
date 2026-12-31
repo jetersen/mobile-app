@@ -24,6 +24,8 @@ data class PlayRequest(
      * [startItem] applies. Server 2.11 only (schema 95); see `LibrarySortRepository.trackListingMenu`.
      */
     val sort: SortOption? = null,
+    /** Local only. Identical taps on opposite sides of a pause are distinct requests. */
+    internal val pauseMark: Int = 0,
 ) {
     /** True when [media] holds an audiobook or an audiobook series (`<provider>://<media type>/<id>`). */
     val playsAudiobook: Boolean

@@ -37,7 +37,8 @@ import kotlinx.coroutines.launch
 class PlayDispatcher(
     private val apiClient: ServiceClient,
     private val scope: CoroutineScope,
-    private val beforeSend: suspend (queueId: String) -> Boolean = { true },
+    private val pauseMark: () -> Int = { 0 },
+    private val beforeSend: suspend (queueId: String, pauseMark: Int) -> Boolean = { _, _ -> true },
 ) {
     private val log = Logger.withTag("Session.PlayDispatch")
 
@@ -66,13 +67,14 @@ class PlayDispatcher(
     /** Enqueues synchronously, so taps keep their order whatever thread the worker runs on. */
     fun play(request: PlayRequest) {
         val queueId = request.queueOrPlayerId
+        val queued = if (request.startsPlayback) request.copy(pauseMark = pauseMark()) else request
         _accepted.tryEmit(queueId)
         var startWorker = false
         val lane = lanes.updateAndGet { current ->
             val lane = current[queueId]
             startWorker = lane == null
             val base = lane ?: Lane()
-            current + (queueId to base.copy(waiting = coalesce(base.waiting, base.inProgress, request)))
+            current + (queueId to base.copy(waiting = coalesce(base.waiting, base.inProgress, queued)))
         }.getValue(queueId)
         log.i { "$queueId: got $request; in progress=${lane.inProgress != null} waiting=${lane.waiting.size}" }
         if (startWorker) scope.launch { drain(queueId) }
@@ -82,7 +84,7 @@ class PlayDispatcher(
         try {
             while (true) {
                 val next = takeNext(queueId) ?: return
-                if (next.startsPlayback && !beforeSend(queueId)) continue
+                if (next.startsPlayback && !beforeSend(queueId, next.pauseMark)) continue
                 if (next.playsAudiobook) disableRepeat(queueId)
                 apiClient.sendRequest(next.toRequest())
                     .onFailure { log.w(it) { "play_media failed for $next: ${it.message}" } }

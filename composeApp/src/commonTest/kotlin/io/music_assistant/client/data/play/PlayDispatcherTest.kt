@@ -108,10 +108,10 @@ class PlayDispatcherTest {
     }
 
     @Test
-    fun `beforeSend runs with the queue id before each request leaves`() = runTest {
+    fun `beforeSend runs with the queue id before each play`() = runTest {
         val client = GatedClient()
         val prepared = mutableListOf<String>()
-        val dispatcher = PlayDispatcher(client, backgroundScope) { queueId ->
+        val dispatcher = PlayDispatcher(client, backgroundScope) { queueId, _ ->
             prepared += queueId
             assertEquals(prepared.size - 1, client.sentMedia.size)
             true
@@ -130,17 +130,53 @@ class PlayDispatcherTest {
     }
 
     @Test
-    fun `a superseded play leaves the lane ready for another request`() = runTest {
+    fun `queue edits do not wait for local audio`() = runTest {
         val client = GatedClient()
-        var ready = false
-        val dispatcher = PlayDispatcher(client, backgroundScope) { ready }
+        val dispatcher = PlayDispatcher(client, backgroundScope) { _, _ -> error("unexpected playback") }
+        listOf(QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT).forEach {
+            dispatcher.play(play(it.name, it))
+            runCurrent()
+            client.answer()
+            runCurrent()
+        }
+        assertEquals(listOf("ADD", "NEXT", "REPLACE_NEXT"), client.sentMedia)
+    }
+
+    @Test
+    fun `a pause cancels both the preparing play and a second waiting tap`() = runTest {
+        val client = GatedClient()
+        var mark = 0
+        val gate = CompletableDeferred<Unit>()
+        val dispatcher = PlayDispatcher(client, backgroundScope, { mark }) { _, atTap ->
+            gate.await()
+            mark == atTap
+        }
         dispatcher.play(play("a"))
         runCurrent()
-        assertTrue(client.sentMedia.isEmpty())
-        ready = true
         dispatcher.play(play("b"))
+        mark++
+        gate.complete(Unit)
         runCurrent()
-        assertEquals(listOf("b"), client.sentMedia)
+        assertTrue(client.sentMedia.isEmpty())
+        assertTrue(dispatcher.busyQueueIds.value.isEmpty())
+    }
+
+    @Test
+    fun `the same play after a pause is a new intent`() = runTest {
+        val client = GatedClient()
+        var mark = 0
+        val gate = CompletableDeferred<Unit>()
+        val dispatcher = PlayDispatcher(client, backgroundScope, { mark }) { _, atTap ->
+            gate.await()
+            mark == atTap
+        }
+        dispatcher.play(play("a"))
+        runCurrent()
+        mark++
+        dispatcher.play(play("a"))
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("a"), client.sentMedia)
     }
 
     @Test

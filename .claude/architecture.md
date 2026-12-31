@@ -129,6 +129,8 @@ actual class PlatformFeature {
   answers only after playback starts, and that can take tens of seconds. It sends one request for each queue at a
   time. It drops a double tap, and a new request that starts playback ("play", "replace" or no option) replaces a
   waiting one (`coalesce`).
+  Playback requests capture the pause mark at tap time, so a pause separates otherwise identical taps.
+  A remote leader waits for the follower's pending controls to finish, even if its audio link drops.
   Before a request that starts playback leaves, the dispatcher calls `LocalPlayerAdapter.prepareQueue` with the queue id. For the local
   player, it waits up to 10 seconds for the audio link and earlier pauses before lifting the hold. A timeout
   or a newer user Pause or Stop cancels the waiting request. Queue-item plays use the same check.

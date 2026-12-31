@@ -173,6 +173,22 @@ class LocalCommandQueueTest {
     }
 
     @Test
+    fun aLeaderPlayCanProceedWhenThePauseSucceedsAfterTheFollowerDisconnects() = runTest {
+        val response = CompletableDeferred<Result<Answer>>()
+        val queue = LocalCommandQueue(ready, recovering, { response.await() }, backgroundScope) { recoveries++ }
+        queue.countPause()
+        launch { queue.sendOrQueue(PlayerAction.Pause, request("pause"), counted = true) }
+        runCurrent()
+        ready.value = false
+        val play = async { queue.awaitPlaybackReady(targetsLeader = true) }
+        runCurrent()
+        assertFalse(play.isCompleted)
+        response.complete(Result.success(OK))
+        assertTrue(play.await())
+        assertFalse(ready.value)
+    }
+
+    @Test
     fun aShortWaitDropsAtTenSecondsEvenWhileReconnecting() = runTest {
         val queue = queue(backgroundScope)
         ready.value = false

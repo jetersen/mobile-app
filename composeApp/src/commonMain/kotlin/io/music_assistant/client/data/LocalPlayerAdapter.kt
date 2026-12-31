@@ -506,6 +506,9 @@ class LocalPlayerAdapter(
             queueOrPlayerId == data?.player?.queueId
     }
 
+    /** Capture at the tap, before the dispatcher can queue or merge the request. */
+    val pauseMark: Int get() = commands.pauseMark
+
     /**
      * A play request from another surface (library, car, Siri, queue item) is about to leave
      * for [queueOrPlayerId]. For the local player: lift the hold before the server's stream
@@ -514,10 +517,17 @@ class LocalPlayerAdapter(
      * session, so a disconnected player asks for the session back. Skip the request if
      * the wait times out or a newer user Pause or Stop supersedes it.
      */
-    suspend fun prepareQueue(queueOrPlayerId: String): Boolean {
+    suspend fun prepareQueue(queueOrPlayerId: String, pausesBefore: Int = pauseMark): Boolean {
         if (!ownsQueue(queueOrPlayerId)) return true
-        val pausesBefore = commands.pauseMark
-        if (!commands.awaitPlaybackReady() || commands.pauseMark != pausesBefore) return false
+        if (commands.pauseMark != pausesBefore) return false
+        // A leader can play while this follower is offline. Still honour Pause and lift the hold.
+        val targetsLeader = queueOrPlayerId != settings.sendspinEffectivePlayerId.value &&
+            localPlayerData.value?.player?.leaderId != null
+        if (!commands.awaitPlaybackReady(pausesBefore, targetsLeader)) {
+            log.i { "Skipped play for $queueOrPlayerId: superseded or timed out" }
+            return false
+        }
+        if (commands.pauseMark != pausesBefore) return false
         hold(false)
         return true
     }
