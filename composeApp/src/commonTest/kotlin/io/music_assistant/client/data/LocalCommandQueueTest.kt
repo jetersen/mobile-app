@@ -178,10 +178,12 @@ class LocalCommandQueueTest {
         ready.value = false
         recovering.value = true
         val play = async { queue.sendOrDrop(listOf(request("next"))) }
+        val prepared = async { queue.awaitPlaybackReady() }
         advanceTimeBy(10_600)
         ready.value = true
         settle()
         assertFalse(play.await(), "a late skip would move playback the user no longer expects")
+        assertFalse(prepared.await(), "queue-item playback has the same deadline")
         assertEquals(emptyList(), sent)
     }
 

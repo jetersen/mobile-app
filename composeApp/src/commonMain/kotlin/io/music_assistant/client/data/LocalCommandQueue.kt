@@ -85,10 +85,11 @@ internal class LocalCommandQueue(
      * Counts a Pause or Stop of the user, which drops every [sendOrDrop] that still waits. Call it
      * when the command is given, before any launch, and pass `counted = true` to its [sendOrQueue]:
      * until then a later Play waits, so it cannot reach the server before this pause. A pause that
-     * the app sends on its own is not counted, so a waiting Play wins.
+     * the app sends on its own must go first too, but leaves the pause mark unchanged
+     * so a waiting Play still wins.
      */
-    fun countPause() {
-        pauses++
+    fun countPause(byApp: Boolean = false) {
+        if (!byApp) pauses++
         pausesInFlight.update { it + 1 }
     }
 
@@ -149,6 +150,12 @@ internal class LocalCommandQueue(
                 }
             }
         }
+    }
+
+    /** Library and queue-item plays send outside this queue, but must follow its pauses. */
+    suspend fun awaitPlaybackReady(): Boolean {
+        if (!isReady.value) requestRecovery()
+        return awaitClear(DropWait.SHORT, null)
     }
 
     private suspend fun awaitClear(wait: DropWait, command: String?): Boolean {

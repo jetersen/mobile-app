@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import io.ktor.client.HttpClient
 import io.music_assistant.sendspin.api.AudioCodec
 import io.music_assistant.sendspin.api.AudioPhase
+import io.music_assistant.sendspin.api.AudioStatus
 import io.music_assistant.sendspin.api.ClockQuality
 import io.music_assistant.sendspin.api.Endpoint
 import io.music_assistant.sendspin.api.FailureCause
@@ -580,12 +581,30 @@ internal class SendspinPlayerImpl(
             _events.tryEmit(PlayerEvent.PlaybackStopped(StopCause.Disabled))
         }
 
-        /** Starved while playing with the connection down is a real outage: stop, and say so. */
+        /**
+         * An empty encoded queue can still leave audio in the sink. Allow a network handoff
+         * to finish before aborting and asking the app to pause. Recovery or a local hold
+         * cancels the timer, while successive disconnected retries share one deadline.
+         */
         suspend fun watchStarvation() {
-            combine(pipeline.status, supervisor.state) { audio, connection ->
-                audio.starved && audio.phase == AudioPhase.Playing && connection !is ConnectionState.Active
-            }.distinctUntilChanged().collect { outage ->
-                if (outage) {
+            fun timeout(audio: AudioStatus, connection: ConnectionState): Long? = when {
+                !audio.starved || audio.phase != AudioPhase.Playing -> null
+                connection is ConnectionState.Active && connection.activated -> null
+                connection is ConnectionState.Failed -> 0L
+                else -> STARVATION_GRACE_MILLIS
+            }
+            combine(pipeline.status, supervisor.state, ::timeout).distinctUntilChanged().collectLatest { wait ->
+                if (wait == null) return@collectLatest
+                // UntilStreamEnds may still be requested after a previous stream released it.
+                val initialHold = hold.value
+                delay(wait)
+                val requested = hold.value
+                if (pipeline.stream.value.held || requested == Hold.On ||
+                    (requested == Hold.UntilStreamEnds && initialHold != requested)
+                ) {
+                    return@collectLatest
+                }
+                if (timeout(pipeline.status.value, supervisor.state.value) != null) {
                     logger.w { "Buffer ran dry while disconnected: stopping playback" }
                     pipeline.apply(StreamAction.Abort)
                     _events.tryEmit(PlayerEvent.PlaybackStopped(StopCause.Starved))
@@ -604,6 +623,7 @@ internal class SendspinPlayerImpl(
             WireVersion.LEGACY_9, WireVersion.SPEC_1_0_RC2 -> null
         }
 
+        const val STARVATION_GRACE_MILLIS = 10_000L
         const val STATE_REPORT_MILLIS = 2_000L
         const val CLOCK_UNSTABLE_MICROS = 60_000_000L
         const val CLOCK_POLL_MILLIS = 100L

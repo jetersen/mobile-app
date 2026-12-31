@@ -31,13 +31,13 @@ import kotlinx.coroutines.launch
  * one, so sending a burst of taps would only make it play each of them in turn. Lanes of
  * different queues are independent.
  *
- * [beforeSend] runs before each request leaves, with its queue id. The local player uses it
- * to bring its audio link up first: the server rejects a play for a player it cannot reach.
+ * [beforeSend] runs before each request that starts playback, with its queue id. The local player uses it
+ * to bring its audio link up first. A false result skips this request and advances the lane.
  */
 class PlayDispatcher(
     private val apiClient: ServiceClient,
     private val scope: CoroutineScope,
-    private val beforeSend: suspend (queueId: String) -> Unit = {},
+    private val beforeSend: suspend (queueId: String) -> Boolean = { true },
 ) {
     private val log = Logger.withTag("Session.PlayDispatch")
 
@@ -82,7 +82,7 @@ class PlayDispatcher(
         try {
             while (true) {
                 val next = takeNext(queueId) ?: return
-                beforeSend(queueId)
+                if (next.startsPlayback && !beforeSend(queueId)) continue
                 if (next.playsAudiobook) disableRepeat(queueId)
                 apiClient.sendRequest(next.toRequest())
                     .onFailure { log.w(it) { "play_media failed for $next: ${it.message}" } }

@@ -348,11 +348,10 @@ internal abstract class SendspinPlayerScenarios(protected val wire: WireVersion)
         }
     }
 
-    @Test
-    fun starvationWhileConnectedIsSilentButStarvationWhileDownStopsPlayback() = playerTest { h ->
+    private suspend fun TestScope.playUntilStarved(h: Harness) {
         val server = h.connectServer()
         h.awaitConnected()
-        h.nextEvent() // ServerRefreshNeeded
+        h.nextEvent()
         server.startStream()
         server.sendAudio(4, currentTime * 1_000, h.pcm(10))
         runCurrent()
@@ -360,11 +359,72 @@ internal abstract class SendspinPlayerScenarios(protected val wire: WireVersion)
         val connected = h.player.state.value as PlayerState.Connected
         assertTrue(connected.audio.starved, "buffer is empty after playing the only chunk")
         assertTrue(h.events.isEmpty, "no stop while the connection is up")
+    }
 
+    @Test
+    fun starvationStopsPlaybackOnlyAfterTheDisconnectedGracePeriod() = playerTest { h ->
+        playUntilStarved(h)
+
+        h.online.value = false
         h.dropConnection()
         runCurrent()
-        assertEquals(PlayerEvent.PlaybackStopped(StopCause.Starved), h.nextEvent())
+        advanceTimeBy(SendspinPlayerImpl.STARVATION_GRACE_MILLIS)
+        assertTrue(h.events.isEmpty, "no forced pause before the grace period expires")
+        runCurrent()
+        assertEquals(PlayerEvent.PlaybackStopped(StopCause.Starved), h.events.tryReceive().getOrThrow())
         assertEquals(AudioPhase.Idle, (h.player.state.value as PlayerState.Reconnecting).audio.phase)
+    }
+
+    @Test
+    fun helloWithoutActivationDoesNotRestartTheStarvationDeadline() = playerTest { h ->
+        playUntilStarved(h)
+
+        val deadline = currentTime + SendspinPlayerImpl.STARVATION_GRACE_MILLIS
+        h.dropConnection()
+        h.awaitReconnecting()
+        val retry = FakeNoiseServer(h.crypto, h.nextTransport(), h.serverStatic, wire = h.wire)
+        retry.establish()
+        retry.completeHelloExchange()
+        h.awaitConnected()
+        advanceTimeBy(deadline - currentTime)
+        assertTrue(h.events.isEmpty)
+        runCurrent()
+        assertEquals(PlayerEvent.PlaybackStopped(StopCause.Starved), h.events.tryReceive().getOrThrow())
+    }
+
+    @Test
+    fun localPauseDuringStarvationCancelsTheForcedPause() = playerTest { h ->
+        playUntilStarved(h)
+
+        h.online.value = false
+        h.dropConnection()
+        assertTrue(h.awaitReconnecting().audio.starved)
+        advanceTimeBy(1_000)
+        h.player.hold(true)
+        runCurrent()
+        assertTrue(h.sink.handles.single().paused)
+        assertEquals(AudioPhase.Idle, (h.player.state.value as PlayerState.Reconnecting).audio.phase)
+        advanceTimeBy(SendspinPlayerImpl.STARVATION_GRACE_MILLIS)
+        runCurrent()
+        assertTrue(h.events.isEmpty, "a local pause supersedes the outage")
+    }
+
+    @Test
+    fun reconnectAfterBufferDrainsCancelsTheForcedPause() = playerTest { h ->
+        playUntilStarved(h)
+
+        h.dropConnection()
+        assertTrue(h.awaitReconnecting().audio.starved)
+        val resumed = h.connectServer()
+        h.awaitConnected()
+        assertEquals(PlayerEvent.ServerRefreshNeeded, h.nextEvent())
+        resumed.startStream()
+        resumed.sendAudio(4, currentTime * 1_000, h.pcm(10))
+        advanceTimeBy(SendspinPlayerImpl.STARVATION_GRACE_MILLIS)
+        runCurrent()
+        assertEquals(2, h.sink.handles.single().writes.size, "the existing sink resumed")
+        assertEquals(0, h.sink.handles.single().flushes)
+        assertTrue(h.events.isEmpty, "the old outage must not pause the resumed stream")
     }
 
     @Test
@@ -427,9 +487,10 @@ internal abstract class SendspinPlayerScenarios(protected val wire: WireVersion)
         runCurrent()
         assertTrue(h.sink.handles.single().writes.size > writesBefore, "audio kept flowing while disconnected")
         assertTrue(h.events.isEmpty, "buffered audio is not an outage")
-        // Only after the buffer runs dry is playback declared stopped.
-        advanceTimeBy(1_500)
+        // The grace period starts at drain, not at disconnect.
+        advanceTimeBy(SendspinPlayerImpl.STARVATION_GRACE_MILLIS)
         runCurrent()
+        assertTrue(h.events.isEmpty, "the buffered time does not count towards starvation")
         assertEquals(PlayerEvent.PlaybackStopped(StopCause.Starved), h.nextEvent())
     }
 

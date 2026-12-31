@@ -22,7 +22,7 @@ internal fun coalesce(
     return if (request == predecessor) base else base + request
 }
 
-private val PlayRequest.startsPlayback: Boolean
+internal val PlayRequest.startsPlayback: Boolean
     get() = when (option) {
         // The server's default queue option is play or replace, so it starts playback too.
         null, QueueOption.PLAY, QueueOption.REPLACE -> true

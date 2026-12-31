@@ -1454,7 +1454,7 @@ class MainDataSource(
         launch {
             when (action) {
                 is QueueAction.PlayQueueItem -> {
-                    localPlayerController.prepareQueue(action.queueId)
+                    if (!localPlayerController.prepareQueue(action.queueId)) return@launch
                     apiClient.sendRequest(
                         Request.Queue.playIndex(
                             queueId = action.queueId,

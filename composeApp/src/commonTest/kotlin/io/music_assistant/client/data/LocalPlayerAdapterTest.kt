@@ -13,6 +13,7 @@ import io.music_assistant.client.data.share.DeviceAudioSource
 import io.music_assistant.client.data.share.UnsupportedDeviceAudioShare
 import io.music_assistant.client.settings.SettingsRepository
 import io.music_assistant.client.ui.compose.common.action.PlayerAction
+import io.music_assistant.client.utils.NetworkLink
 import io.music_assistant.client.utils.SessionState
 import io.music_assistant.sendspin.api.AudioCodec
 import io.music_assistant.sendspin.api.AudioStatus
@@ -25,6 +26,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -57,6 +59,7 @@ class LocalPlayerAdapterTest {
     private val player = FakePlayer()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val tracker = PlayerPositionTracker()
+    private val link = MutableStateFlow<NetworkLink?>(NetworkLink(1L, isCellular = false))
     private val adapter = run {
         val preferences = UserPreferences(client)
         LocalPlayerAdapter(
@@ -67,6 +70,7 @@ class LocalPlayerAdapterTest {
             userPreferences = preferences,
             errorBus = ErrorMessageBus(),
             endpoints = LocalPlayerEndpoints(client, settings, scope),
+            networkLink = link,
             playerFactory = { _, _, _ -> player },
             deviceAudioSource = DeviceAudioSource(UnsupportedDeviceAudioShare(), MutableStateFlow(null)),
         )
@@ -106,6 +110,22 @@ class LocalPlayerAdapterTest {
     }
 
     @Test
+    fun networkHandoffsCheckTheExistingConnectionWithoutIssuingPlaybackCommands() = runBlocking<Unit> {
+        playing()
+        assertEquals(0, player.connectionChecks)
+        link.value = NetworkLink(2L, isCellular = true)
+        assertEquals(1, await { player.connectionChecks.takeIf { it > 0 } })
+        link.value = null
+        delay(SETTLE_MS)
+        assertEquals(1, player.connectionChecks)
+        link.value = NetworkLink(3L, isCellular = false)
+        assertEquals(2, await { player.connectionChecks.takeIf { it > 1 } })
+        assertFalse(player.held.value)
+        assertTrue(adapter.localPlayerData.value?.player?.isPlaying == true)
+        assertTrue(client.sent.tryReceive().isFailure)
+    }
+
+    @Test
     fun anAppForegroundAsksThePlayerForAConnectionCheck() = runBlocking<Unit> {
         withTimeoutOrNull(TIMEOUT_MS) { client.foreground.subscriptionCount.first { it > 0 } }
             ?: fail("the adapter does not collect the foreground events")
@@ -115,7 +135,24 @@ class LocalPlayerAdapterTest {
     }
 
     @Test
-    fun starvationPausesLikeTheUserAndKeepsTheSessionWanted() = runBlocking<Unit> {
+    fun starvationDoesNotCancelAPlayWaitingForReconnect() = runBlocking<Unit> {
+        val local = playing()
+        player.state.value = PlayerState.Reconnecting(1, null, AudioStatus.IDLE)
+        press(PlayerAction.Play)
+        player.emit(PlayerEvent.PlaybackStopped(StopCause.Starved))
+        await { player.held.value.takeIf { it } }
+        val answer = CompletableDeferred<Unit>().also { client.answerGate = it }
+        player.connect()
+        assertEquals(PAUSE, client.nextSent().command)
+        adapter.onServerPlayerUpdate(local.copy(isPlaying = false))
+        answer.complete(Unit)
+        assertEquals(PLAY, client.nextSent().command)
+        assertTrue(adapter.localPlayerData.value?.pendingPlay == true)
+        assertFalse(player.held.value)
+    }
+
+    @Test
+    fun starvationPausesAndKeepsTheSessionWanted() = runBlocking<Unit> {
         playing()
         player.emit(PlayerEvent.PlaybackStopped(StopCause.Starved))
 
@@ -434,6 +471,23 @@ class LocalPlayerAdapterTest {
     }
 
     @Test
+    fun queuePlayWaitsForTheStarvationPauseToDrain() = runBlocking<Unit> {
+        val local = playing()
+        player.state.value = PlayerState.Reconnecting(1, null, AudioStatus.IDLE)
+        val prepared = launch { adapter.prepareQueue(local.id) }
+        await { client.recoveries.value.takeIf { it > 0 } }
+        player.emit(PlayerEvent.PlaybackStopped(StopCause.Starved))
+        await { client.recoveries.value.takeIf { it > 1 } } // the pause is queued
+        val answer = CompletableDeferred<Unit>().also { client.answerGate = it }
+        player.connect()
+        assertEquals(PAUSE, client.nextSent().command)
+        assertTrue(prepared.isActive, "the pause is still in flight")
+        answer.complete(Unit)
+        withTimeout(TIMEOUT_MS) { prepared.join() }
+        assertFalse(player.held.value)
+    }
+
+    @Test
     fun preparingAnOwnedQueueLiftsTheHoldAndWaitsForTheConnection() = runBlocking<Unit> {
         val local = playing()
         player.emit(PlayerEvent.PlaybackStopped(StopCause.Starved))
@@ -444,14 +498,34 @@ class LocalPlayerAdapterTest {
         assertTrue(player.held.value, "a foreign queue changes nothing")
 
         player.state.value = PlayerState.Disabled
-        val prepared = launch { adapter.prepareQueue(local.id) }
-        await { player.held.value.takeUnless { it } }
-        delay(SETTLE_MS)
-        assertTrue(prepared.isActive, "waits for the player")
+        val prepared = async { adapter.prepareQueue(local.id) }
         await { client.recoveries.value.takeIf { it > 0 } }
-
+        assertTrue(player.held.value, "keep the hold until the play can leave")
         player.connect()
-        prepared.join()
+        assertTrue(prepared.await())
+        assertFalse(player.held.value)
+    }
+
+    @Test
+    fun aUserPauseSupersedesAQueuePlayWaitingForReconnect() = runBlocking<Unit> {
+        val local = playing()
+        player.state.value = PlayerState.Reconnecting(1, null, AudioStatus.IDLE)
+        val prepared = async { adapter.prepareQueue(local.id) }
+        await { client.recoveries.value.takeIf { it > 0 } }
+        press(PlayerAction.Pause)
+        player.connect()
+        assertEquals(PAUSE, client.nextSent().command)
+        assertFalse(prepared.await())
+        assertTrue(player.held.value)
+    }
+
+    @Test
+    fun anAlreadyPlayingResumeDoesNotLeaveAPendingPlayAfterPause() = runBlocking<Unit> {
+        val local = playing()
+        press(PlayerAction.Play)
+        assertEquals(PLAY, client.nextSent().command)
+        adapter.onServerPlayerUpdate(local.copy(isPlaying = false))
+        assertFalse(adapter.localPlayerData.value?.pendingPlay == true)
     }
 
     @Test
@@ -547,6 +621,7 @@ class LocalPlayerAdapterTest {
             if (!streaming) held.value = false
         }
 
+        @kotlin.concurrent.Volatile
         var connectionChecks = 0
 
         override fun checkConnection() {

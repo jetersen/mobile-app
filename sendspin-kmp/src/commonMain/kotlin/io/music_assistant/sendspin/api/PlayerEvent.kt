@@ -24,7 +24,7 @@ public sealed interface PlayerEvent {
 }
 
 public enum class StopCause {
-    /** Buffer ran dry while the connection was down. */
+    /** The buffer ran dry and the connection failed or did not recover within the grace period. */
     Starved,
     ServerEnded,
     Cleared,

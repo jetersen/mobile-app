@@ -2,6 +2,14 @@
 
 All changes to `io.github.music-assistant:sendspin-kmp` are in this file.
 
+## Unreleased
+
+### Fixes
+
+- When the encoded audio queue runs dry during a disconnect, the player gives the connection
+  10 seconds to recover before reporting `StopCause.Starved`. Audio already in the output
+  device can finish playing. A local pause or stop still takes effect immediately.
+
 ## 0.4.0
 
 ### Changes that need action

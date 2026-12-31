@@ -23,6 +23,7 @@ import io.music_assistant.client.settings.SendspinPlayerSettings
 import io.music_assistant.client.settings.SettingsRepository
 import io.music_assistant.client.ui.compose.common.DataState
 import io.music_assistant.client.ui.compose.common.action.PlayerAction
+import io.music_assistant.client.utils.NetworkLink
 import io.music_assistant.client.utils.SessionState
 import io.music_assistant.client.utils.combineState
 import io.music_assistant.client.utils.mapState
@@ -108,6 +109,7 @@ class LocalPlayerAdapter(
     private val endpoints: LocalPlayerEndpoints,
     playerFactory: LocalPlayerFactory,
     deviceAudioSource: DeviceAudioSource,
+    networkLink: StateFlow<NetworkLink?>,
     /**
      * The device output level, offered to the server while the user turns it on. Null on a platform that
      * cannot set it ([io.music_assistant.client.utils.supportsServerVolume]).
@@ -257,6 +259,14 @@ class LocalPlayerAdapter(
         launch { player.events.collect(::onPlayerEvent) }
         // A long background leaves the link in a long backoff or silently dead; check it at once.
         launch { apiClient.foregroundEvents.collect { player.checkConnection() } }
+        // A VPN can keep the default network online throughout a handoff. Probe the
+        // existing session on the new link, or wake a retry, without dropping queued audio.
+        val linkAtStart = networkLink.value
+        launch {
+            networkLink.dropWhile { it == linkAtStart }.collect { link ->
+                if (link != null) player.checkConnection()
+            }
+        }
         val formatAtStart = settings.sendspinPlayerSettings.value.streamFormat()
         launch { restartStreamOnFormatChange(formatAtStart) }
         // A connection proves the peer again, so a later lost channel may rebuild it.
@@ -359,11 +369,10 @@ class LocalPlayerAdapter(
             }
 
             is PlayerEvent.PlaybackStopped -> when (event.cause) {
-                // A local pause like a user's: held, queued, and answered with a pause if the
-                // server starts a stream first. The player never resumes on its own.
+                // A delayed outage must not cancel a newer Play, skip or seek.
                 StopCause.Starved -> {
                     log.w { "Playback stopped: buffer ran dry while disconnected" }
-                    pauseLocalIfPlaying()
+                    localPlayerData.value?.player?.takeIf { it.isPlaying }?.let { pauseByApp(it.id) }
                 }
 
                 StopCause.FocusLost -> {
@@ -395,15 +404,7 @@ class LocalPlayerAdapter(
             // send it again. Built from the event's id, because the player data may be gone.
             is PlayerEvent.StreamStartedWhileHeld -> {
                 log.i { "Server started a stream while held: pausing ${event.playerId}" }
-                // A Play that waits for this reconnect still wins, so it stays pending.
-                optimisticPause(byApp = true)
-                launch {
-                    // Not a user pause, so not counted: a Play that waits for this reconnect still wins.
-                    commands.sendOrQueue(
-                        PlayerAction.Pause,
-                        Request.Player.simpleCommand(playerId = event.playerId, command = "pause"),
-                    )
-                }
+                pauseByApp(event.playerId)
             }
 
             is PlayerEvent.Warning -> {
@@ -466,7 +467,7 @@ class LocalPlayerAdapter(
             val wait = if (resume) DropWait.WHILE_RECONNECTING else DropWait.SHORT
             val sent = commands.sendOrDrop(listOfNotNull(resync, request), wait, pausesBefore) {
                 if (resume) releaseResume(token, dropped = false)
-                if (!appliedNow) applyOptimisticUpdate(data, action)
+                if (!appliedNow || outputHeld) applyOptimisticUpdate(data, action)
                 if (resume) armPendingPlayTimeout()
             }
             if (resume && !sent) releaseResume(token, dropped = true)
@@ -488,11 +489,11 @@ class LocalPlayerAdapter(
         var owned = false
         localState.update { state ->
             owned = state.waitingResume === token
-            when {
-                !owned -> state
-                dropped -> state.copy(waitingResume = null, data = state.data?.copy(pendingPlay = false))
-                else -> state.copy(waitingResume = null)
-            }
+            if (!owned) return@update state
+            state.copy(
+                waitingResume = null,
+                data = state.data?.let { it.copy(pendingPlay = !dropped && !it.player.isPlaying) },
+            )
         }
         if (owned && dropped) cancelPendingPlayTimeout()
     }
@@ -510,18 +511,15 @@ class LocalPlayerAdapter(
      * for [queueOrPlayerId]. For the local player: lift the hold before the server's stream
      * arrives, or it would be paused again, and wait for the player to be connected, or the
      * server rejects the play for an unreachable player. A WebRTC audio channel needs the MA
-     * session, so a disconnected player asks for the session back. Returns once the player is
-     * connected or the wait budget is spent; the request is sent either way, so a failure is
-     * the server's answer.
+     * session, so a disconnected player asks for the session back. Skip the request if
+     * the wait times out or a newer user Pause or Stop supersedes it.
      */
-    suspend fun prepareQueue(queueOrPlayerId: String) {
-        if (!ownsQueue(queueOrPlayerId)) return
+    suspend fun prepareQueue(queueOrPlayerId: String): Boolean {
+        if (!ownsQueue(queueOrPlayerId)) return true
+        val pausesBefore = commands.pauseMark
+        if (!commands.awaitPlaybackReady() || commands.pauseMark != pausesBefore) return false
         hold(false)
-        if (player.state.value is PlayerState.Connected) return
-        apiClient.requestCommandRecovery()
-        withTimeoutOrNull(LocalCommandQueue.SEND_OR_DROP_WAIT_MS) {
-            player.state.first { it is PlayerState.Connected }
-        }
+        return true
     }
 
     /** Platform remote command (Control Center, lock screen, CarPlay). */
@@ -652,7 +650,7 @@ class LocalPlayerAdapter(
     /** The spinner is the only feedback an offline Play gives; [armPendingPlayTimeout] bounds it. */
     private fun optimisticPlay() {
         hold(false)
-        updateData { current -> current?.copy(pendingPlay = true) }
+        updateData { current -> current?.let { it.copy(pendingPlay = !it.player.isPlaying) } }
         armPendingPlayTimeout()
     }
 
@@ -786,6 +784,18 @@ class LocalPlayerAdapter(
         updateData { current ->
             if (current == null || current.player.isPlaying) return@updateData current
             current.copy(player = current.player.copy(isPlaying = true), pendingPlay = false)
+        }
+    }
+
+    private fun pauseByApp(playerId: String) {
+        commands.countPause(byApp = true)
+        optimisticPause(byApp = true)
+        launch {
+            commands.sendOrQueue(
+                PlayerAction.Pause,
+                Request.Player.simpleCommand(playerId = playerId, command = "pause"),
+                counted = true,
+            )
         }
     }
 

@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlayDispatcherTest {
@@ -113,6 +114,7 @@ class PlayDispatcherTest {
         val dispatcher = PlayDispatcher(client, backgroundScope) { queueId ->
             prepared += queueId
             assertEquals(prepared.size - 1, client.sentMedia.size)
+            true
         }
 
         dispatcher.play(play("a", queue = "kitchen"))
@@ -125,6 +127,20 @@ class PlayDispatcherTest {
 
         assertEquals(listOf("kitchen", "kitchen"), prepared)
         assertEquals(listOf("a", "b"), client.sentMedia)
+    }
+
+    @Test
+    fun `a superseded play leaves the lane ready for another request`() = runTest {
+        val client = GatedClient()
+        var ready = false
+        val dispatcher = PlayDispatcher(client, backgroundScope) { ready }
+        dispatcher.play(play("a"))
+        runCurrent()
+        assertTrue(client.sentMedia.isEmpty())
+        ready = true
+        dispatcher.play(play("b"))
+        runCurrent()
+        assertEquals(listOf("b"), client.sentMedia)
     }
 
     @Test
